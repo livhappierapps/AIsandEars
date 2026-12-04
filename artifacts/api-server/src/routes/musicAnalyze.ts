@@ -37,8 +37,7 @@ import { logger } from "../lib/logger";
 const execFileAsync = promisify(execFile);
 
 // Resolve ffmpeg binary: allow override via FFMPEG_BIN env var, otherwise rely on PATH.
-// In the Replit NixOS environment, ffmpeg is on PATH via the runtime PATH configuration.
-// In production deployments, set FFMPEG_BIN to an absolute path if needed.
+// In production deployments, set FFMPEG_BIN to an absolute path if ffmpeg is not on PATH.
 const FFMPEG_BIN = process.env.FFMPEG_BIN ?? "ffmpeg";
 
 const router: IRouter = Router();

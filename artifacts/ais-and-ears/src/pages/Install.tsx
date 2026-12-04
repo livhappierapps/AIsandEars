@@ -4,7 +4,7 @@ import { Helmet } from "react-helmet-async";
 import { Download, Smartphone, Shield, Zap } from "lucide-react";
 
 // When VITE_API_BASE_URL is set (Cloudflare Pages deployment) the APK download
-// lives on the Render API host, not same-origin. Empty string = same-origin (Replit).
+// lives on the Render API host, not same-origin. Empty string = same-origin (API and web on the same host).
 const API_BASE = import.meta.env.VITE_API_BASE_URL
   ? normalizeApiOrigin(import.meta.env.VITE_API_BASE_URL)
   : "";

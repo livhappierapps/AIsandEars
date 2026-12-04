@@ -2,11 +2,11 @@
 
 > **2026-11-06 audit:** This PR was not deployed. The existing supplied API is `https://aisandears.onrender.com`; do not create a duplicate service just by following this older guide. Review [the audit](docs/AUDIT-2026-11-06.md) before release. No free-tier uptime, model-cost or no-credit-card guarantee is made. Deployment/signing/store operations require separate approval.
 
-This guide moves AIs&Ears off Replit onto free infrastructure that runs forever.
+This is the Render / Neon / Cloudflare Pages deployment reference for AIs & Ears.
 
-**When you're done**: Replit is still where you code. But the live app runs on its own.
+The live API is `https://aisandears.onrender.com`. This GitHub repo is the source of truth; the project is not hosted on Replit.
 
-**Total cost**: $0/month. No credit card needed for any of these steps.
+**Total cost**: the current API can run on Render's free web tier with a Neon free database ($0/month). Free tiers have no uptime guarantee — review current provider terms before relying on them.
 
 ---
 
@@ -28,11 +28,13 @@ Click the **copy icon** next to it. (Two overlapping squares.)
 ✅ You have a connection string. It starts with `postgresql://`.
 
 **Step 4 — Push the schema to Neon**
-Come back to Replit. Open the shell. Run this (paste your connection string where it says `YOUR_NEON_URL`):
+From a clone of this repo on your machine, run this (paste your connection string where it says `YOUR_NEON_URL`):
 
 ```bash
-DATABASE_URL="YOUR_NEON_URL" pnpm --filter @workspace/db run db:push
+DATABASE_URL="YOUR_NEON_URL" pnpm --filter @workspace/db run push
 ```
+
+There is no `db:push` script. `push` runs `drizzle-kit push` and is limited to the `paid_sessions` table. `push-force` is the same command.
 
 Wait for it to finish. You should see tables being created.
 
@@ -72,7 +74,7 @@ Add each of these one at a time. Click **Add Environment Variable** for each:
 | `WHOP_PLAN_FULL_SESSION` | Your Whop plan ID |
 | `WHOP_COMPANY_ID` | Your Whop company ID |
 | `SESSION_SECRET` | Any long random string (like a password) |
-| `BRIDGE_API_KEY` | Same value as your Replit `BRIDGE_API_KEY` secret |
+| `BRIDGE_API_KEY` | Shared secret for `POST /api/bridge/session` (Middlemain and other clients) |
 | `EXPO_TOKEN` | Your Expo access token |
 | `OWNER_PASS` | *(optional)* Private owner pass, at least 24 characters (use a long random string). Enables `POST /api/owner-pass` and the small **Owner access** link on the packages screen, which starts a 24-hour voice + vision session without Whop. Unset = the route returns 404. Five wrong tries from one address locks it for 15 minutes. |
 | `APP_BASE_URL` | Web checkout return origin (not the API origin) |
@@ -192,8 +194,9 @@ Only after separate build/signing approval and the provisioning checks in the au
 
 **Step 22 — Update Whop webhook URL**
 Go to: **app.whop.com** → your app → **Webhooks**
-Update the webhook URL from the Replit URL to your Render URL:
+Set the webhook URL to your Render URL:
 `https://YOUR-RENDER-URL/api/whop/webhook`
+(If it still points at a `*.replit.app` host, replace it.)
 
 **Step 23 — Update Whop redirect URLs**
 In your Whop app settings, update any allowed redirect domains to include `ais-and-ears.pages.dev`.
@@ -209,7 +212,7 @@ In your Whop app settings, update any allowed redirect domains to include `ais-a
 | Database | Neon | $0 |
 | Keep-alive | UptimeRobot | $0 |
 
-If Replit disappears, users notice nothing. Come back here to code; the app runs itself.
+The app runs on Render, a Neon (or other) Postgres, and optionally Cloudflare Pages. This GitHub repo is the source of truth.
 
 ---
 
