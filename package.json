@@ -13,9 +13,5 @@
     "eas-cli": "20.5.1",
     "prettier": "^3.9.5",
     "typescript": "~6.0.3"
-  },
-  "dependencies": {
-    "@replit/connectors-sdk": "^0.4.1",
-    "@replit/revenuecat-sdk": "^5.0.0"
   }
 }

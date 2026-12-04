@@ -8,8 +8,7 @@ import "./index.css";
 
 // Point the generated API client at the external API host when deployed to
 // Cloudflare Pages (or any host that isn't the API server itself).
-// When VITE_API_BASE_URL is unset the client uses same-origin relative paths
-// (current Replit behaviour — no change needed there).
+// When VITE_API_BASE_URL is unset the client uses same-origin relative paths.
 setBaseUrl(
   import.meta.env.VITE_API_BASE_URL
     ? normalizeApiOrigin(import.meta.env.VITE_API_BASE_URL)
