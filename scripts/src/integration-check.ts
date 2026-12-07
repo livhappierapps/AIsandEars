@@ -7,7 +7,7 @@
  *   pnpm --filter @workspace/scripts run check
  *
  * Override the target with:
- *   API_URL=https://your-domain.replit.app/api pnpm --filter @workspace/scripts run check
+ *   API_URL=https://aisandears.onrender.com/api pnpm --filter @workspace/scripts run check
  */
 
 const BASE = process.env.API_URL ?? "http://localhost:80/api";

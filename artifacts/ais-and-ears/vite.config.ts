@@ -2,11 +2,9 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
-import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
 
-// PORT and BASE_PATH are required for the Replit dev server.
-// For static builds (Cloudflare Pages, CI) they default to safe values —
-// PORT is irrelevant during `vite build`, and BASE_PATH defaults to "/".
+// PORT is honored when set (Render/dev) and defaults to 3000 for local/static builds.
+// PORT is irrelevant during `vite build`. BASE_PATH defaults to "/".
 const rawPort = process.env.PORT ?? "3000";
 const port = Number(rawPort);
 if (Number.isNaN(port) || port <= 0) {
@@ -20,20 +18,6 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
-    runtimeErrorOverlay(),
-    ...(process.env.NODE_ENV !== "production" &&
-    process.env.REPL_ID !== undefined
-      ? [
-          await import("@replit/vite-plugin-cartographer").then((m) =>
-            m.cartographer({
-              root: path.resolve(import.meta.dirname, ".."),
-            }),
-          ),
-          await import("@replit/vite-plugin-dev-banner").then((m) =>
-            m.devBanner(),
-          ),
-        ]
-      : []),
   ],
   resolve: {
     alias: {

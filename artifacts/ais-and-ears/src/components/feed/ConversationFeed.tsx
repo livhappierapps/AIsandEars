@@ -45,7 +45,7 @@ const MUSIC_BUFFER_CHUNKS = 50; // AudioWorklet emits 100ms, not 500ms
 
 // When the web app is served from Cloudflare Pages (or any host other than the API server)
 // set VITE_API_BASE_URL to the API origin, e.g. https://ais-and-ears-api.onrender.com
-// Leave it unset for same-origin deployments (Replit).
+// Leave it unset for same-origin deployments (API and web on the same host).
 const API_BASE = import.meta.env.VITE_API_BASE_URL
   ? normalizeApiOrigin(import.meta.env.VITE_API_BASE_URL)
   : "";
@@ -495,7 +495,7 @@ export function ConversationFeed({
       }
 
       // When VITE_API_BASE_URL is set the API lives on a different host (e.g. Render).
-      // Otherwise fall back to same-origin (Replit-hosted).
+      // Otherwise fall back to same-origin (API and web on the same host).
       if (mediaEpochRef.current !== epoch) return;
       const wsBase = API_BASE
         ? API_BASE.replace(/^https:/, "wss:").replace(/^http:/, "ws:")

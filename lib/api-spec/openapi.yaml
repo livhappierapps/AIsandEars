@@ -5,7 +5,7 @@ info:
   description: AIs&Ears API specification — paid-only xAI Grok realtime app
 servers:
   - url: /api
-    description: Base API path (proxied by Replit reverse proxy)
+    description: Base API path (same-origin or reverse-proxied under /api)
 tags:
   - name: health
     description: Health operations

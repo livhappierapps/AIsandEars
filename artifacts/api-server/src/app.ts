@@ -60,20 +60,13 @@ app.post(
   },
 );
 
-// CORS — allow origins listed in ALLOWED_ORIGINS (comma-separated, no trailing slash)
-// Falls back to REPLIT_DOMAINS for backwards compatibility with Replit-hosted deployments.
-// In dev (neither var set) all origins are allowed.
+// CORS — allow origins listed in ALLOWED_ORIGINS (comma-separated, no trailing slash).
+// If ALLOWED_ORIGINS is unset or empty, all origins are allowed (local/dev).
 //
 // Example: ALLOWED_ORIGINS=https://ais-and-ears.pages.dev,https://yourdomain.com
-const allowedOrigins: string[] = (() => {
-  if (process.env.ALLOWED_ORIGINS) {
-    return process.env.ALLOWED_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean);
-  }
-  if (process.env.REPLIT_DOMAINS) {
-    return process.env.REPLIT_DOMAINS.split(",").map((d) => `https://${d.trim()}`);
-  }
-  return [];
-})();
+const allowedOrigins: string[] = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean)
+  : [];
 
 app.use(
   cors({
