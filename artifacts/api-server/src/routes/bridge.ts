@@ -25,10 +25,14 @@ import { normalizeApiOrigin } from "@workspace/media-utils";
  *   - Only bridge-created sessions can be renewed through the bridge key
  */
 
-import { timingSafeEqual } from "crypto";
+import { createHash, timingSafeEqual } from "crypto";
 import { Router, type Request, type Response } from "express";
 import { storage } from "../storage";
 import { logger } from "../lib/logger";
+import { FailureLimiter, clientIp } from "../lib/clientIp";
+
+/** 10 wrong keys per client per 15 min, then 429 (the key itself is 256-bit). */
+export const bridgeKeyFailures = new FailureLimiter(10, 15 * 60 * 1000);
 
 const router = Router();
 
@@ -49,22 +53,30 @@ function checkBridgeKey(req: Request, res: Response): boolean {
     res.status(404).json({ error: "Not found", code: "not_found" });
     return false;
   }
+  const ip = clientIp(req);
+  const retryAfter = bridgeKeyFailures.retryAfter(ip);
+  if (retryAfter) {
+    res.setHeader("Retry-After", String(retryAfter));
+    res.status(429).json({ error: "Too many invalid API keys. Try again later.", code: "rate_limited" });
+    return false;
+  }
   const { apiKey } = (req.body ?? {}) as { apiKey?: unknown };
   if (typeof apiKey !== "string" || !apiKey) {
     res.status(400).json({ error: "apiKey is required", code: "invalid_request" });
     return false;
   }
-  // Timing-safe comparison — prevents timing attacks on the key check
-  const keyBytes = Buffer.from(apiKey),
-    expectedBytes = Buffer.from(bridgeKey);
-  const safeEqual =
-    keyBytes.length === expectedBytes.length &&
-    timingSafeEqual(keyBytes, expectedBytes);
+  // Timing-safe comparison on fixed-length digests (no length leak either).
+  const safeEqual = timingSafeEqual(
+    createHash("sha256").update(apiKey).digest(),
+    createHash("sha256").update(bridgeKey).digest(),
+  );
   if (!safeEqual) {
-    logger.warn({ ip: req.ip }, "Bridge session: invalid API key");
+    bridgeKeyFailures.fail(ip);
+    logger.warn({ ip }, "Bridge session: invalid API key");
     res.status(401).json({ error: "Invalid API key", code: "invalid_api_key" });
     return false;
   }
+  bridgeKeyFailures.succeed(ip);
   return true;
 }
 

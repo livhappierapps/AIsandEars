@@ -19,6 +19,7 @@ import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { Router, type Request, type Response } from "express";
 import { storage } from "../storage";
 import { logger } from "../lib/logger";
+import { FailureLimiter, clientIp } from "../lib/clientIp";
 
 export const OWNER_TIER = "full-monthly"; // voice + vision
 export const OWNER_SESSION_HOURS = 24;
@@ -27,15 +28,11 @@ export const MIN_OWNER_PASS_LENGTH = 24;
 export const MAX_FAILED_ATTEMPTS = 5;
 export const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 
-const failures = new Map<string, { count: number; resetAt: number }>();
+const failures = new FailureLimiter(MAX_FAILED_ATTEMPTS, ATTEMPT_WINDOW_MS);
 
 /** Test hook: clear the in-memory limiter. */
 export function resetOwnerPassLimiter(): void {
   failures.clear();
-}
-
-function clientKey(req: Request): string {
-  return req.ip || req.socket.remoteAddress || "unknown";
 }
 
 function digest(value: string): Buffer {
@@ -61,15 +58,11 @@ router.post("/owner-pass", async (req: Request, res: Response): Promise<void> =>
     return;
   }
 
-  const key = clientKey(req);
+  const key = clientIp(req);
   const now = Date.now();
-  let entry = failures.get(key);
-  if (entry && entry.resetAt <= now) {
-    failures.delete(key);
-    entry = undefined;
-  }
-  if (entry && entry.count >= MAX_FAILED_ATTEMPTS) {
-    res.setHeader("Retry-After", String(Math.ceil((entry.resetAt - now) / 1000)));
+  const retryAfter = failures.retryAfter(key, now);
+  if (retryAfter) {
+    res.setHeader("Retry-After", String(retryAfter));
     res.status(429).json({ error: "Too many attempts. Try again later." });
     return;
   }
@@ -81,15 +74,13 @@ router.post("/owner-pass", async (req: Request, res: Response): Promise<void> =>
   }
 
   if (!ownerPassMatches(code.trim(), expected)) {
-    const next = entry ?? { count: 0, resetAt: now + ATTEMPT_WINDOW_MS };
-    next.count += 1;
-    failures.set(key, next);
+    failures.fail(key, now);
     logger.warn({ event: "owner_pass_rejected" }, "Owner pass: wrong code");
     res.status(401).json({ error: "That code didn't work." });
     return;
   }
 
-  failures.delete(key);
+  failures.succeed(key);
   try {
     const session = await storage.createSession({
       id: randomUUID(),

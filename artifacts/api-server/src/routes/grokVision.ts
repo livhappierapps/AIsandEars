@@ -165,7 +165,7 @@ router.post("/grok-vision", async (req, res): Promise<void> => {
           sessionId,
           upstreamStatus: response.status,
           failureReason,
-          responseText: text.slice(0, 500),
+          responseText: text.slice(0, 500).replace(/xai-[A-Za-z0-9*]+/g, "xai-<redacted>"),
         },
         "xAI Vision API error",
       );
@@ -173,7 +173,8 @@ router.post("/grok-vision", async (req, res): Promise<void> => {
         { sessionId, upstreamStatus: response.status, failureReason },
         "grok-vision upstream failure",
       );
-      res.status(502).json({ error: "Grok Vision API error", details: text });
+      // Never echo the upstream body: on auth failures it names (part of) the key.
+      res.status(502).json({ error: "Grok Vision API error", failureReason });
       return;
     }
 
@@ -187,7 +188,7 @@ router.post("/grok-vision", async (req, res): Promise<void> => {
   } catch (err: any) {
     req.log?.error({ err, sessionId }, "Grok vision unhandled error");
     logger.error({ err, sessionId }, "grok-vision unhandled error");
-    res.status(500).json({ error: err.message ?? "Vision processing failed" });
+    res.status(500).json({ error: "Vision processing failed" });
   }
 });
 
