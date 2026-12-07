@@ -44,6 +44,15 @@ export class AudioFormatError extends Error {
   }
 }
 
+/**
+ * ffmpeg parses untrusted input. Never hand it our environment (XAI_API_KEY,
+ * DATABASE_URL, BRIDGE_API_KEY, ...): a decoder memory-corruption bug would
+ * otherwise read every secret from its own environ.
+ */
+const FFMPEG_ENV: NodeJS.ProcessEnv = {
+  PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+};
+
 let cachedFfmpeg: string | undefined;
 /** Path of the ffmpeg binary to run. */
 export function ffmpegPath(): string {
@@ -62,7 +71,7 @@ export function ffmpegPath(): string {
 /** True when an ffmpeg binary can actually be executed. */
 export async function ffmpegAvailable(): Promise<boolean> {
   try {
-    await execFileAsync(ffmpegPath(), ["-version"], { timeout: 5_000 });
+    await execFileAsync(ffmpegPath(), ["-version"], { timeout: 5_000, env: FFMPEG_ENV });
     return true;
   } catch {
     return false;
@@ -110,7 +119,7 @@ export async function transcodeToPcm16(
         "pcm_s16le",
         outPath,
       ],
-      { timeout: 15_000, maxBuffer: 1_048_576 },
+      { timeout: 15_000, maxBuffer: 1_048_576, env: FFMPEG_ENV },
     );
     const pcm = await fs.promises.readFile(outPath);
     if (!pcm.length)

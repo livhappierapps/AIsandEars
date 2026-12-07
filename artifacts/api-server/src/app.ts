@@ -8,6 +8,17 @@ import { WebhookHandlers } from "./webhookHandlers";
 import { applyTrustProxy } from "./lib/trustProxy";
 
 const app: Express = express();
+app.disable("x-powered-by");
+
+// Baseline security headers (JSON API; no HTML is served).
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-site");
+  next();
+});
 
 // Real client IPs behind Render's proxy (needed for per-client rate limits).
 applyTrustProxy(app);
@@ -45,13 +56,8 @@ app.post(
   "/api/whop/webhook",
   express.raw({ type: "application/json" }),
   async (req, res): Promise<void> => {
-    const signature = req.headers["whop-signature"] as string | undefined;
-    if (!signature) {
-      res.status(400).json({ error: "Missing whop-signature" });
-      return;
-    }
     try {
-      await WebhookHandlers.processWhopWebhook(req.body as Buffer, signature);
+      await WebhookHandlers.processWhopWebhook(req.body as Buffer, req.headers);
       res.status(200).json({ received: true });
     } catch (err: any) {
       logger.error({ err }, "Webhook error");
@@ -74,7 +80,7 @@ app.use(
       if (!origin) return callback(null, true);
       if (allowedOrigins.length === 0) return callback(null, true);
       if (allowedOrigins.includes(origin)) return callback(null, true);
-      callback(new Error(`CORS: origin '${origin}' not permitted`));
+      callback(Object.assign(new Error("Origin not permitted"), { status: 403 }));
     },
     credentials: true,
   }),
@@ -98,7 +104,10 @@ app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
     "Unhandled route error",
   );
   if (!res.headersSent) {
-    res.status(status).json({ error: err.message ?? "Internal server error" });
+    // 4xx from body-parser/CORS are safe to echo; never echo internals on 5xx.
+    res.status(status).json({
+      error: status < 500 && err.expose !== false ? (err.message ?? "Bad request") : "Internal server error",
+    });
   }
 });
 

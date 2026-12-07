@@ -112,7 +112,7 @@ router.post("/checkout", async (req, res): Promise<void> => {
     req.log?.error({ err: err.message }, "Whop checkout error");
     res.status(503).json({
       error: "payment_unavailable",
-      message: err.message ?? "Failed to create Whop checkout",
+      message: "Failed to create Whop checkout",
     });
   }
 });
@@ -184,7 +184,7 @@ router.get("/checkout/verify", async (req, res): Promise<void> => {
     });
   } catch (err: any) {
     req.log?.error({ err: err.message }, "Whop verify error");
-    res.status(400).json({ error: err.message ?? "Verification failed" });
+    res.status(400).json({ error: "Verification failed" });
   }
 });
 
