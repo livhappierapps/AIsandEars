@@ -196,7 +196,6 @@ Only after separate build/signing approval and the provisioning checks in the au
 Go to: **app.whop.com** → your app → **Webhooks**
 Set the webhook URL to your Render URL:
 `https://YOUR-RENDER-URL/api/whop/webhook`
-(If it still points at a `*.replit.app` host, replace it.)
 
 **Step 23 — Update Whop redirect URLs**
 In your Whop app settings, update any allowed redirect domains to include `ais-and-ears.pages.dev`.

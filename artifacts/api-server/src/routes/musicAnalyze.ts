@@ -25,6 +25,12 @@
  */
 
 import { Router, type IRouter } from "express";
+import {
+  PCM_SAMPLE_RATE,
+  formatHintMatches,
+  isKnownFormatHint,
+  isValidBase64,
+} from "@workspace/media-utils";
 import { storage } from "../storage";
 import { logger } from "../lib/logger";
 import { AudioFormatError, normalizeToPcm16 } from "../lib/audioFormat";
@@ -33,25 +39,6 @@ const router: IRouter = Router();
 
 // Hard cap: ~5MB base64 ≈ ~3.75MB audio
 const MAX_AUDIO_B64_CHARS = 5_000_000;
-
-// ── Format hint (informational only) ──────────────────────────────────────────
-
-const KNOWN_FORMAT_HINTS = new Set([
-  "wav", "pcm16", "m4a", "mp4", "3gp", "3gpp", "aac", "amr",
-  "ogg", "opus", "webm", "mp3", "flac", "caf",
-]);
-
-/** True when a legacy client `format` hint agrees with the sniffed container. */
-function formatMatches(hint: string, container: string): boolean {
-  const h = hint.toLowerCase();
-  if (container === "mp4") return ["m4a", "mp4", "3gp", "3gpp", "aac"].includes(h);
-  if (container === "adts") return h === "aac";
-  if (container === "wav") return h === "wav" || h === "pcm16";
-  if (container === "webm") return h === "webm";
-  if (container === "ogg") return h === "ogg" || h === "opus";
-  return h === container;
-}
-
 
 const MAJOR_PROFILE = [
   6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
@@ -81,7 +68,7 @@ interface ParsedAudio {
   sampleRate: number;
 }
 
-function fromRawPCM16(buffer: Buffer, sampleRate = 24000): ParsedAudio {
+function fromRawPCM16(buffer: Buffer, sampleRate = PCM_SAMPLE_RATE): ParsedAudio {
   const numSamples = Math.floor(buffer.length / 2);
   const samples = new Float32Array(numSamples);
   for (let i = 0; i < numSamples; i++) {
@@ -328,7 +315,7 @@ router.post("/music-analyze", async (req, res): Promise<void> => {
     res.status(400).json({ error: "audioData (base64) is required" });
     return;
   }
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(audioData) || audioData.length % 4 !== 0) {
+  if (!isValidBase64(audioData)) {
     res.status(400).json({ error: "audioData must be valid base64" });
     return;
   }
@@ -368,7 +355,7 @@ router.post("/music-analyze", async (req, res): Promise<void> => {
     // The container is identified from its bytes, never from `format` or the
     // file name: Middleman's Android recorder writes AAC into files named .wav.
     // `format` is accepted for backward compatibility and only logged.
-    if (format !== undefined && !KNOWN_FORMAT_HINTS.has(String(format).toLowerCase())) {
+    if (format !== undefined && !isKnownFormatHint(String(format))) {
       res.status(400).json({ error: "Unsupported audio format", code: "unsupported_audio" });
       return;
     }
@@ -376,14 +363,14 @@ router.post("/music-analyze", async (req, res): Promise<void> => {
     let parsed: ParsedAudio;
     try {
       const norm = await normalizeToPcm16(rawBuffer, { maxSeconds: 10 });
-      if (format && norm.container !== "pcm" && !formatMatches(format, norm.container))
+      if (format && norm.container !== "pcm" && !formatHintMatches(format, norm.container))
         logger.info(
           { sessionId, hint: format, actual: norm.container },
           "music-analyze: format hint did not match audio bytes; used bytes",
         );
       parsed = fromRawPCM16(
         norm.pcm,
-        norm.container === "pcm" ? (clientSampleRate ?? 24000) : 24000,
+        norm.container === "pcm" ? (clientSampleRate ?? PCM_SAMPLE_RATE) : PCM_SAMPLE_RATE,
       );
     } catch (err) {
       if (err instanceof AudioFormatError) {

@@ -1,4 +1,10 @@
-import { normalizeApiOrigin } from "@workspace/media-utils";
+import {
+  PCM_SAMPLE_RATE,
+  base64ToBytes,
+  bytesToBase64,
+  concatPcmBase64,
+  normalizeApiOrigin,
+} from "@workspace/media-utils";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Button } from "@/components/ui/button";
@@ -326,13 +332,11 @@ export function ConversationFeed({
     const ctx = audioCtxRef.current;
     if (!ctx || discardAudioRef.current || !settingsRef.current.verbalResponses)
       return;
-    const raw = atob(b64);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    const bytes = base64ToBytes(b64);
     const int16 = new Int16Array(bytes.buffer);
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
-    const buf = ctx.createBuffer(1, float32.length, 24000);
+    const buf = ctx.createBuffer(1, float32.length, PCM_SAMPLE_RATE);
     buf.copyToChannel(float32, 0);
     playbackQueueRef.current.push(buf);
     if (!isPlayingRef.current) playNext();
@@ -446,7 +450,7 @@ export function ConversationFeed({
     );
 
     try {
-      const ctx = new AudioContext({ sampleRate: 24000 });
+      const ctx = new AudioContext({ sampleRate: PCM_SAMPLE_RATE });
       audioCtxRef.current = ctx;
       await ctx.resume();
       if (mediaEpochRef.current !== epoch) return;
@@ -455,7 +459,7 @@ export function ConversationFeed({
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: useMic
             ? {
-                sampleRate: 24000,
+                sampleRate: PCM_SAMPLE_RATE,
                 channelCount: 1,
                 echoCancellation: false,
                 noiseSuppression: false,
@@ -550,17 +554,13 @@ export function ConversationFeed({
           )
             return;
           const int16 = new Int16Array(e.data);
-          const bytes = new Uint8Array(int16.buffer);
-          let binary = "";
-          for (let i = 0; i < bytes.length; i++)
-            binary += String.fromCharCode(bytes[i]);
-          const b64 = btoa(binary);
+          const b64 = bytesToBase64(new Uint8Array(int16.buffer));
           ws.send(
             JSON.stringify({ type: "input_audio_buffer.append", audio: b64 }),
           );
 
-          // Accumulate raw PCM binary chunks for music analysis (keep last 50 × 100ms = 5 seconds)
-          musicPcmBufferRef.current.push(binary);
+          // Accumulate base64 PCM chunks for music analysis (keep last 50 × 100ms = 5 seconds)
+          musicPcmBufferRef.current.push(b64);
           if (musicPcmBufferRef.current.length > MUSIC_BUFFER_CHUNKS)
             musicPcmBufferRef.current.shift();
         };
@@ -604,22 +604,14 @@ export function ConversationFeed({
     if (musicPcmBufferRef.current.length < 20) return; // need ≥ 2 seconds
 
     const chunks = musicPcmBufferRef.current.slice(-40); // last 4 seconds
-    let combined = "";
-    for (const chunk of chunks) combined += chunk;
-
-    // Encode combined raw PCM binary as base64
-    let b64 = "";
-    try {
-      b64 = btoa(combined);
-    } catch {
-      return;
-    }
+    const b64 = concatPcmBase64(chunks);
+    if (!b64) return;
 
     busyRef.current.add("music");
     try {
       const data = await mediaRequest(
         "music-analyze",
-        { sessionId, audioData: b64, sampleRate: 24000 },
+        { sessionId, audioData: b64, sampleRate: PCM_SAMPLE_RATE },
         "music",
       );
       if (
