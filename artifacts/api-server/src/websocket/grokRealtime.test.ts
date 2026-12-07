@@ -321,3 +321,130 @@ describe("grokRealtime lifecycle logging", () => {
     expect((await waitForClose(client)).code).toBe(4003);
   });
 });
+
+// ── Middleman contract: signals that survive Render's proxy, AAC transcode ────
+describe("grokRealtime Middleman contract", () => {
+  let server: ReturnType<typeof createServer>;
+  let port: number;
+
+  beforeAll(async () => {
+    process.env.XAI_API_KEY = "test-xai-key";
+    server = createServer();
+    attachGrokRealtimeProxy(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    port = (server.address() as AddressInfo).port;
+  });
+  afterAll(async () => {
+    delete process.env.XAI_API_KEY;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  beforeEach(() => {
+    vi.mocked(storage.getSession).mockReset();
+    shared.lastXaiInstance = null;
+  });
+
+  /** Collect every text frame until the socket closes. */
+  function collect(ws: WsType) {
+    const frames: Record<string, any>[] = [];
+    ws.on("message", (d) => {
+      try {
+        frames.push(JSON.parse(d.toString()));
+      } catch {}
+    });
+    return frames;
+  }
+
+  it("sends a JSON session_expired error frame BEFORE closing (close codes get swallowed)", async () => {
+    const expiresAt = new Date(Date.now() - 60_000);
+    vi.mocked(storage.getSession).mockResolvedValue({ id: "x", expiresAt } as never);
+    const client = connectClient(port, "?sessionId=x");
+    const frames = collect(client);
+    await waitForClose(client);
+    expect(frames).toEqual([
+      {
+        type: "error",
+        error: expect.objectContaining({
+          code: "session_expired",
+          fatal: true,
+          retryable: false,
+          expiresAt: expiresAt.toISOString(),
+        }),
+      },
+    ]);
+  });
+
+  it("codes unknown sessions as invalid_session, non-retryable", async () => {
+    vi.mocked(storage.getSession).mockResolvedValue(null);
+    const client = connectClient(port, "?sessionId=nope");
+    const frames = collect(client);
+    await waitForClose(client);
+    expect(frames[0].error).toMatchObject({ code: "invalid_session", retryable: false });
+  });
+
+  it("marks a DB failure during lookup as retryable server_unavailable", async () => {
+    vi.mocked(storage.getSession).mockRejectedValue(new Error("db down"));
+    const client = connectClient(port, "?sessionId=db");
+    const frames = collect(client);
+    expect((await waitForClose(client)).code).toBe(4500);
+    expect(frames[0].error).toMatchObject({ code: "server_unavailable", retryable: true });
+  });
+
+  it("includes sessionId and expiresAt in the connected event", async () => {
+    const expiresAt = new Date(Date.now() + 3_600_000);
+    vi.mocked(storage.getSession).mockResolvedValue({ id: "ok", expiresAt } as never);
+    const client = connectClient(port, "?sessionId=ok");
+    const msg = JSON.parse(await waitForMessage(client));
+    expect(msg).toEqual({ type: "connected", sessionId: "ok", expiresAt: expiresAt.toISOString() });
+    client.close(1000);
+    await waitForClose(client);
+  });
+
+  it("keeps an open socket alive when the session was renewed before expiry", async () => {
+    const soon = new Date(Date.now() + 150);
+    const later = new Date(Date.now() + 3_600_000);
+    vi.mocked(storage.getSession)
+      .mockResolvedValueOnce({ id: "r", expiresAt: soon } as never)
+      .mockResolvedValue({ id: "r", expiresAt: later } as never);
+    const client = connectClient(port, "?sessionId=r");
+    const frames = collect(client);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(client.readyState).toBe(1);
+    expect(frames.map((f) => f.type)).toEqual(["connected", "session.renewed"]);
+    expect(frames[1].expiresAt).toBe(later.toISOString());
+    client.close(1000);
+    await waitForClose(client);
+  });
+
+  it("transcodes an AAC/M4A append to PCM16 and preserves frame order", async () => {
+    vi.mocked(storage.getSession).mockResolvedValue({
+      id: "aac",
+      expiresAt: new Date(Date.now() + 3_600_000),
+    } as never);
+    const { execFileSync } = await import("node:child_process");
+    const { ffmpegPath, sniffContainer } = await import("../lib/audioFormat");
+    const m4a = execFileSync(ffmpegPath(), [
+      "-hide_banner", "-loglevel", "error",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-c:a", "aac", "-ac", "1", "-f", "mp4",
+      "-movflags", "frag_keyframe+empty_moov", "pipe:1",
+    ]);
+    const client = connectClient(port, "?sessionId=aac");
+    await waitForMessage(client); // connected
+    client.send(JSON.stringify({ type: "input_audio_buffer.append", audio: m4a.toString("base64") }));
+    client.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    const xai = shared.lastXaiInstance!;
+    for (let i = 0; i < 100 && xai.send.mock.calls.length < 3; i++)
+      await new Promise((r) => setTimeout(r, 20));
+    const sent = xai.send.mock.calls.map(([p]) => JSON.parse(String(p)));
+    expect(sent.map((m) => m.type)).toEqual([
+      "session.update",
+      "input_audio_buffer.append",
+      "input_audio_buffer.commit",
+    ]);
+    const pcm = Buffer.from(sent[1].audio, "base64");
+    expect(sniffContainer(pcm)).toBe("pcm");
+    expect(pcm.length).toBeGreaterThan(44_000); // ~1 s @ 24 kHz mono PCM16
+    client.close(1000);
+    await waitForClose(client);
+  });
+});

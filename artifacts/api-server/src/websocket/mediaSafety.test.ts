@@ -72,25 +72,31 @@ describe("PCM16 WAV trust boundary", () => {
     b.writeUInt32LE(0xffffffff, 40);
     expect(() => extractPcm16Wav(b.toString("latin1"))).toThrow();
   });
-  it("returns a service error instead of forwarding compressed audio", () => {
+  it("routes compressed audio to the transcoder instead of forwarding it", () => {
     const b = Buffer.alloc(32);
     b.write("ftypM4A ", 4);
-    expect(
-      handleClientFrame(
-        JSON.stringify({
-          type: "input_audio_buffer.append",
-          audio: b.toString("base64"),
-        }),
-      ).kind,
-    ).toBe("error");
+    const action = handleClientFrame(
+      JSON.stringify({
+        type: "input_audio_buffer.append",
+        audio: b.toString("base64"),
+      }),
+    );
+    expect(action.kind).toBe("transcode");
+    if (action.kind === "transcode") expect(action.container).toBe("mp4");
   });
-  it("returns a service error for a damaged WAV", () =>
-    expect(
-      handleClientFrame(
-        JSON.stringify({
-          type: "input_audio_buffer.append",
-          audio: wav().subarray(0, 20).toString("base64"),
-        }),
-      ).kind,
-    ).toBe("error"));
+  it("never forwards a damaged WAV as raw PCM (transcoder validates it)", () => {
+    const action = handleClientFrame(
+      JSON.stringify({
+        type: "input_audio_buffer.append",
+        audio: wav().subarray(0, 20).toString("base64"),
+      }),
+    );
+    expect(action.kind).not.toBe("forward");
+  });
+  it("rejects invalid base64 audio with a coded error", () => {
+    const action = handleClientFrame(
+      JSON.stringify({ type: "input_audio_buffer.append", audio: "not base64!" }),
+    );
+    expect(action).toMatchObject({ kind: "error", code: "invalid_audio" });
+  });
 });

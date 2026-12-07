@@ -17,6 +17,10 @@ interface SessionStore {
   createSession(data: InsertSession): Promise<Session>;
   getSessionByPaymentId(paymentSessionId: string): Promise<Session | null>;
   getSession(id: string): Promise<Session | null>;
+  /** Move a session's expiry. Returns the updated row, or null if unknown. */
+  extendSession(id: string, expiresAt: Date): Promise<Session | null>;
+  /** Cheap reachability check: resolves when the store answers a query. */
+  ping(): Promise<"ok" | "memory">;
 }
 
 class PgStorage implements SessionStore {
@@ -46,6 +50,22 @@ class PgStorage implements SessionStore {
       .from(sessionsTable)
       .where(eq(sessionsTable.id, id));
     return session ?? null;
+  }
+
+  async extendSession(id: string, expiresAt: Date): Promise<Session | null> {
+    const [{ db, sessionsTable }, { eq }] = await this.mod;
+    const [session] = await db
+      .update(sessionsTable)
+      .set({ expiresAt })
+      .where(eq(sessionsTable.id, id))
+      .returning();
+    return session ?? null;
+  }
+
+  async ping(): Promise<"ok"> {
+    const [{ pool }] = await this.mod;
+    await pool.query("select 1");
+    return "ok";
   }
 }
 
@@ -81,6 +101,17 @@ export class MemoryStorage implements SessionStore {
 
   async getSession(id: string): Promise<Session | null> {
     return this.sessions.get(id) ?? null;
+  }
+
+  async extendSession(id: string, expiresAt: Date): Promise<Session | null> {
+    const s = this.sessions.get(id);
+    if (!s) return null;
+    s.expiresAt = expiresAt;
+    return s;
+  }
+
+  async ping(): Promise<"memory"> {
+    return "memory";
   }
 }
 
