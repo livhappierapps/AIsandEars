@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   handleClientFrame,
   normalizeSessionConfig,
-  stripWavHeader,
   translateUpstreamFrame,
 } from "./realtimeProtocol";
 
@@ -35,6 +34,15 @@ function wav(pcm: Buffer, extraChunk?: { id: string; body: Buffer }): Buffer {
   return Buffer.concat([riff, body]);
 }
 
+/** The base64 audio the proxy would forward for an append frame. */
+function forwardedAudio(b64: string): string {
+  const action = handleClientFrame(
+    JSON.stringify({ type: "input_audio_buffer.append", audio: b64 }),
+  );
+  if (action.kind !== "forward") throw new Error(`expected forward, got ${action.kind}`);
+  return JSON.parse(action.payload).audio;
+}
+
 describe("realtimeProtocol", () => {
   it("answers ping locally", () => {
     expect(handleClientFrame('{"type":"ping"}')).toEqual({ kind: "pong" });
@@ -43,7 +51,7 @@ describe("realtimeProtocol", () => {
   it("strips a standard 44-byte WAV header", () => {
     const pcm = Buffer.from([1, 2, 3, 4, 5, 6]);
     const b64 = wav(pcm).toString("base64");
-    expect(stripWavHeader(b64)).toBe(pcm.toString("base64"));
+    expect(forwardedAudio(b64)).toBe(pcm.toString("base64"));
   });
 
   it("strips WAV headers with extra chunks (iOS FLLR)", () => {
@@ -51,12 +59,12 @@ describe("realtimeProtocol", () => {
     const b64 = wav(pcm, { id: "FLLR", body: Buffer.alloc(4044) }).toString(
       "base64",
     );
-    expect(stripWavHeader(b64)).toBe(pcm.toString("base64"));
+    expect(forwardedAudio(b64)).toBe(pcm.toString("base64"));
   });
 
   it("leaves raw PCM alone", () => {
     const raw = Buffer.from([0, 1, 0, 1]).toString("base64");
-    expect(stripWavHeader(raw)).toBe(raw);
+    expect(forwardedAudio(raw)).toBe(raw);
   });
 
   it("rewrites WAV audio inside input_audio_buffer.append", () => {

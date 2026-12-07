@@ -1,11 +1,13 @@
 /**
- * audioFormat.ts — identify audio by its bytes (never by file name or hint)
- * and convert anything compressed to the one format xAI Realtime accepts:
- * raw PCM16, little-endian, 24 kHz, mono.
+ * audioFormat.ts — server-side audio normalization: any supported payload →
+ * raw PCM16, little-endian, 24 kHz, mono (what xAI Realtime accepts).
+ *
+ * Container detection, naming (extension/MIME/demuxer), hint handling, base64
+ * validation and WAV parsing all live in `@workspace/media-utils` (audio.ts);
+ * this module adds the Node-only part: planning and ffmpeg transcoding.
  *
  * Why: Middleman's Android recorder writes AAC-in-MP4 (or ADTS) into a file
- * named ".wav". Trusting the name produced garbage or hard rejections. Here
- * the container is sniffed from magic bytes and transcoded with ffmpeg.
+ * named ".wav". Trusting the name produced garbage or hard rejections.
  *
  * ffmpeg resolution order: FFMPEG_BIN env → the `ffmpeg-static` npm binary
  * (bundled at install time, so it works on Render's native Node runtime,
@@ -18,56 +20,16 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { extractPcm16Wav } from "@workspace/media-utils";
+import {
+  AUDIO_FORMATS,
+  PCM_SAMPLE_RATE,
+  extractPcm16Wav,
+  isValidBase64,
+  sniffContainer,
+  type AudioContainer,
+} from "@workspace/media-utils";
 
 const execFileAsync = promisify(execFile);
-
-export type AudioContainer =
-  | "wav" // RIFF/WAVE (may still be non-PCM16 or the wrong rate)
-  | "mp4" // ISO-BMFF: .m4a / .mp4 / .3gp (Android MPEG_4 + AAC)
-  | "adts" // raw AAC with ADTS headers (Android AAC_ADTS)
-  | "ogg"
-  | "webm" // Matroska/WebM (browser MediaRecorder)
-  | "amr"
-  | "mp3"
-  | "flac"
-  | "caf" // Apple Core Audio Format
-  | "pcm"; // no recognizable header: assume raw PCM16
-
-/** ffmpeg demuxer names for each compressed container. */
-const FFMPEG_DEMUXER: Record<Exclude<AudioContainer, "pcm">, string> = {
-  wav: "wav",
-  mp4: "mp4",
-  adts: "aac",
-  ogg: "ogg",
-  webm: "matroska",
-  amr: "amr",
-  mp3: "mp3",
-  flac: "flac",
-  caf: "caf",
-};
-
-/** Identify the audio container from its first bytes. */
-export function sniffContainer(buf: Buffer): AudioContainer {
-  const ascii = (start: number, end: number) =>
-    buf.length >= end ? buf.toString("latin1", start, end) : "";
-  // Any RIFF header counts as WAV, even when damaged, so it is never mistaken
-  // for raw PCM (the WAV path validates it strictly).
-  if (ascii(0, 4) === "RIFF") return "wav";
-  if (ascii(4, 8) === "ftyp") return "mp4";
-  if (ascii(0, 4) === "OggS") return "ogg";
-  if (buf.length >= 4 && buf.readUInt32BE(0) === 0x1a45dfa3) return "webm";
-  if (ascii(0, 5) === "#!AMR") return "amr";
-  if (ascii(0, 4) === "fLaC") return "flac";
-  if (ascii(0, 4) === "caff") return "caf";
-  if (ascii(0, 3) === "ID3") return "mp3";
-  if (buf.length >= 2 && buf[0] === 0xff) {
-    // 12-bit sync word. ADTS has layer bits == 00; MPEG audio (mp3) has != 00.
-    if ((buf[1] & 0xf6) === 0xf0) return "adts";
-    if ((buf[1] & 0xe0) === 0xe0 && (buf[1] & 0x06) !== 0) return "mp3";
-  }
-  return "pcm";
-}
 
 export class AudioFormatError extends Error {
   constructor(
@@ -114,7 +76,7 @@ export async function ffmpegAvailable(): Promise<boolean> {
  */
 export async function transcodeToPcm16(
   input: Buffer,
-  container: Exclude<AudioContainer, "pcm">,
+  container: Compressed,
   maxSeconds = 10,
 ): Promise<Buffer> {
   const id = crypto.randomBytes(8).toString("hex");
@@ -132,14 +94,14 @@ export async function transcodeToPcm16(
         "-protocol_whitelist",
         "file",
         "-f",
-        FFMPEG_DEMUXER[container],
+        AUDIO_FORMATS[container].demuxer!,
         "-i",
         inPath,
         "-t",
         String(maxSeconds),
         "-vn",
         "-ar",
-        "24000",
+        String(PCM_SAMPLE_RATE),
         "-ac",
         "1",
         "-f",
@@ -172,6 +134,45 @@ export async function transcodeToPcm16(
   }
 }
 
+export type Compressed = Exclude<AudioContainer, "pcm">;
+
+/** What to do with an audio payload. */
+export type AudioPlan =
+  /** Already PCM16 24 kHz mono (a WAV's header has been stripped). */
+  | { kind: "pcm"; pcm: Buffer; container: "pcm" | "wav" }
+  /** Needs ffmpeg: compressed container, or a WAV that is not PCM16/24k/mono. */
+  | { kind: "transcode"; audio: Buffer; container: Compressed };
+
+/** Decide, from the bytes alone, how to turn `buf` into PCM16 24 kHz mono. */
+export function planAudio(buf: Buffer): AudioPlan {
+  if (!buf.length) throw new AudioFormatError("Audio is empty", "invalid_audio");
+  const container = sniffContainer(buf);
+  if (container === "pcm") {
+    if (buf.length % 2)
+      throw new AudioFormatError(
+        "Raw PCM16 audio must contain whole 16-bit samples",
+        "invalid_audio",
+      );
+    return { kind: "pcm", pcm: buf, container };
+  }
+  if (container === "wav") {
+    try {
+      const pcm = Buffer.from(extractPcm16Wav(buf.toString("latin1")), "latin1");
+      return { kind: "pcm", pcm, container };
+    } catch {
+      // Valid RIFF but not PCM16/24k/mono (or slightly damaged): let ffmpeg try.
+    }
+  }
+  return { kind: "transcode", audio: buf, container };
+}
+
+/** Same as planAudio for a base64 string, with a length cap (for live frames). */
+export function planAudioBase64(b64: string, maxChars: number): AudioPlan {
+  if (!isValidBase64(b64, maxChars))
+    throw new AudioFormatError("Invalid or oversized base64 audio", "invalid_audio");
+  return planAudio(Buffer.from(b64, "base64"));
+}
+
 export interface NormalizedAudio {
   /** Raw PCM16 LE, 24 kHz, mono. */
   pcm: Buffer;
@@ -181,34 +182,14 @@ export interface NormalizedAudio {
   transcoded: boolean;
 }
 
-/**
- * Turn any supported audio payload into raw PCM16 24 kHz mono.
- * - PCM16 24 kHz mono WAV: header stripped in-process (fast path).
- * - Other WAV (wrong rate, stereo, float…) and compressed containers: ffmpeg.
- * - No header: treated as raw PCM16 (must have whole 16-bit samples).
- */
+/** Turn any supported audio payload into raw PCM16 24 kHz mono. */
 export async function normalizeToPcm16(
   buf: Buffer,
   opts: { maxSeconds?: number } = {},
 ): Promise<NormalizedAudio> {
-  if (!buf.length) throw new AudioFormatError("Audio is empty", "invalid_audio");
-  const container = sniffContainer(buf);
-  if (container === "pcm") {
-    if (buf.length % 2)
-      throw new AudioFormatError(
-        "Raw PCM16 audio must contain whole 16-bit samples",
-        "invalid_audio",
-      );
-    return { pcm: buf, container, transcoded: false };
-  }
-  if (container === "wav") {
-    try {
-      const pcm = Buffer.from(extractPcm16Wav(buf.toString("latin1")), "latin1");
-      return { pcm, container, transcoded: false };
-    } catch {
-      // Valid RIFF but not PCM16/24k/mono (or slightly damaged): let ffmpeg try.
-    }
-  }
-  const pcm = await transcodeToPcm16(buf, container, opts.maxSeconds);
-  return { pcm, container, transcoded: true };
+  const plan = planAudio(buf);
+  if (plan.kind === "pcm")
+    return { pcm: plan.pcm, container: plan.container, transcoded: false };
+  const pcm = await transcodeToPcm16(plan.audio, plan.container, opts.maxSeconds);
+  return { pcm, container: plan.container, transcoded: true };
 }

@@ -7,9 +7,9 @@ import {
   ffmpegAvailable,
   ffmpegPath,
   normalizeToPcm16,
-  sniffContainer,
   AudioFormatError,
 } from "./audioFormat";
+import { sniffContainer } from "@workspace/media-utils";
 
 let dir: string;
 /** Generate a 1 s 440 Hz tone in the given ffmpeg output format. */
@@ -27,31 +27,6 @@ beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), "aie-audiofmt-"));
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
-
-describe("sniffContainer (magic bytes, never file names)", () => {
-  const b = (s: string, at = 0) => {
-    const buf = Buffer.alloc(16);
-    buf.write(s, at, "latin1");
-    return buf;
-  };
-  it.each([
-    [b("RIFF____WAVE"), "wav"],
-    [b("RIFFbroken!!"), "wav"],
-    [b("ftypM4A ", 4), "mp4"],
-    [b("ftyp3gp4", 4), "mp4"],
-    [b("OggS"), "ogg"],
-    [Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0]), "webm"],
-    [b("#!AMR\n"), "amr"],
-    [b("fLaC"), "flac"],
-    [b("caff"), "caf"],
-    [b("ID3"), "mp3"],
-    [Buffer.from([0xff, 0xf1, 0x50, 0x80]), "adts"],
-    [Buffer.from([0xff, 0xfb, 0x90, 0x64]), "mp3"],
-    [Buffer.from([1, 0, 2, 0]), "pcm"],
-  ])("%#: identifies %s", (buf, expected) =>
-    expect(sniffContainer(buf as Buffer)).toBe(expected),
-  );
-});
 
 describe("normalizeToPcm16 (real ffmpeg, bundled ffmpeg-static)", () => {
   it("uses a runnable ffmpeg binary", async () => {

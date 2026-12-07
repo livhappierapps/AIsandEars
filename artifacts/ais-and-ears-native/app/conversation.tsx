@@ -14,7 +14,12 @@
  * Vision: tap camera → ImagePicker → POST /api/grok-vision → Leo describes what it sees
  */
 
-import { extractPcm16Wav } from "@workspace/media-utils";
+import {
+  PCM_SAMPLE_RATE,
+  audioExtension,
+  concatPcmBase64,
+  wavBase64ToPcmBase64,
+} from "@workspace/media-utils";
 import { apiUrl, socketUrl } from "@/lib/api";
 import { Audio } from "expo-av";
 // SDK 54's expo-file-system moved readAsStringAsync/deleteAsync to the
@@ -81,7 +86,7 @@ const MIC_RECORDING_OPTIONS: Audio.RecordingOptions = {
     ...Audio.RecordingOptionsPresets.HIGH_QUALITY.android,
   },
   ios: {
-    extension: ".wav",
+    extension: audioExtension("wav"),
     audioQuality: Audio.IOSAudioQuality.MAX,
     outputFormat: Audio.IOSOutputFormat.LINEARPCM,
     sampleRate: 24000,
@@ -101,7 +106,7 @@ const MIC_RECORDING_OPTIONS: Audio.RecordingOptions = {
 const ANDROID_MUSIC_OPTIONS: Audio.RecordingOptions = {
   ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
   android: {
-    extension: ".m4a",
+    extension: audioExtension("mp4"),
     outputFormat: Audio.AndroidOutputFormat.MPEG_4,
     audioEncoder: Audio.AndroidAudioEncoder.AAC,
     sampleRate: 44100,
@@ -609,7 +614,7 @@ export default function ConversationScreen() {
             const base64 = await FileSystem.readAsStringAsync(uri, {
               encoding: FileSystem.EncodingType.Base64,
             });
-            const pcm = btoa(extractPcm16Wav(atob(base64)));
+            const pcm = wavBase64ToPcmBase64(base64);
             if (!active()) return;
             wsRef.current!.send(
               JSON.stringify({ type: "input_audio_buffer.append", audio: pcm }),
@@ -716,17 +721,8 @@ export default function ConversationScreen() {
 
     const chunks = pcmChunksRef.current.slice(-8); // last 4 seconds
 
-    // Concatenate binary strings (PCM16 is 8-bit-safe via Latin-1)
-    let combined = "";
-    for (const chunk of chunks) {
-      try {
-        combined += atob(chunk);
-      } catch {
-        /* skip corrupted chunks */
-      }
-    }
-    if (!combined) return;
-    const combinedB64 = btoa(combined);
+    const combinedB64 = concatPcmBase64(chunks);
+    if (!combinedB64) return;
 
     musicBusyRef.current = true;
     try {
@@ -736,7 +732,7 @@ export default function ConversationScreen() {
         body: JSON.stringify({
           sessionId: verifiedSessionId,
           audioData: combinedB64,
-          sampleRate: 24000,
+          sampleRate: PCM_SAMPLE_RATE,
         }),
       });
       if (musicAnalysisActiveRef.current && musicEpochRef.current === epoch)

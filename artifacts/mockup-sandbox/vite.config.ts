@@ -5,7 +5,7 @@ import path from "path";
 import { mockupPreviewPlugin } from "./mockupPreviewPlugin";
 
 // PORT and BASE_PATH are honored when set; defaults allow local/CI builds
-// without a Replit-style environment.
+// without extra environment setup.
 const rawPort = process.env.PORT ?? "3000";
 const port = Number(rawPort);
 if (Number.isNaN(port) || port <= 0) {

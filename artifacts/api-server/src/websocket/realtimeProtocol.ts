@@ -1,5 +1,5 @@
-import { extractPcm16Wav } from "@workspace/media-utils";
-import { sniffContainer, type AudioContainer } from "../lib/audioFormat";
+import { PCM_SAMPLE_RATE } from "@workspace/media-utils";
+import { AudioFormatError, planAudioBase64, type Compressed } from "../lib/audioFormat";
 /**
  * realtimeProtocol.ts — pure helpers that adapt traffic between our clients
  * (web app, Expo app, Middleman bridge) and the current xAI Voice Agent API.
@@ -37,7 +37,10 @@ const ALLOWED_SESSION_KEYS = new Set([
   "replace",
 ]);
 
-export const PCM_RATE = 24000;
+/** Live frames are capped at ~750 KB of audio. */
+const MAX_AUDIO_B64_CHARS = 1_000_000;
+
+export const PCM_RATE = PCM_SAMPLE_RATE;
 
 export function defaultAudioConfig() {
   return {
@@ -74,43 +77,6 @@ export function normalizeSessionConfig(
   return out;
 }
 
-/**
- * If `b64` is a base64-encoded RIFF/WAVE file, return base64 of just the PCM
- * payload of its `data` chunk. Otherwise return the input unchanged.
- *
- * Handles extra chunks (LIST, FLLR on iOS, …) instead of assuming a fixed
- * 44-byte header. The Middleman bridge sends whole .wav files.
- */
-export function stripWavHeader(b64: string): string {
-  if (
-    !b64 ||
-    b64.length > 1_000_000 ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(b64) ||
-    b64.length % 4 !== 0
-  )
-    throw new Error("Invalid or oversized base64 audio");
-  const buf = Buffer.from(b64, "base64");
-  if (buf.toString("ascii", 0, 4) === "RIFF")
-    return Buffer.from(
-      extractPcm16Wav(buf.toString("latin1")),
-      "latin1",
-    ).toString("base64");
-  // Raw PCM has no self-identifying header; reject known compressed containers.
-  const head = buf.toString("ascii", 0, 12);
-  if (
-    head.includes("ftyp") ||
-    head.startsWith("OggS") ||
-    head.startsWith("#!AMR") ||
-    head.startsWith("ID3")
-  )
-    throw new Error(
-      "Compressed audio is not PCM16; live voice needs 24 kHz mono PCM16",
-    );
-  if (!buf.length || buf.length % 2)
-    throw new Error("PCM16 audio must contain complete 16-bit samples");
-  return b64;
-}
-
 export type ClientAction =
   | { kind: "pong" }
   | { kind: "forward"; payload: string }
@@ -122,7 +88,7 @@ export type ClientAction =
       kind: "transcode";
       message: Record<string, unknown>;
       audio: Buffer;
-      container: Exclude<AudioContainer, "pcm">;
+      container: Compressed;
     };
 
 /** Decide what to do with one text frame from a client. */
@@ -155,49 +121,28 @@ export function handleClientFrame(raw: string): ClientAction {
     msg.type === "input_audio_buffer.append" &&
     typeof msg.audio === "string"
   ) {
-    const b64 = msg.audio;
-    if (
-      !b64 ||
-      b64.length > 1_000_000 ||
-      !/^[A-Za-z0-9+/]+={0,2}$/.test(b64) ||
-      b64.length % 4 !== 0
-    )
-      return {
-        kind: "error",
-        code: "invalid_audio",
-        message: "Invalid or oversized base64 audio",
-      };
     // Identify the audio by its bytes, not by what the client called it:
     // Android's recorder writes AAC into files named ".wav".
-    const head = Buffer.from(b64.slice(0, 64), "base64");
-    const container = sniffContainer(head);
-    if (container !== "pcm" && container !== "wav")
-      return {
-        kind: "transcode",
-        message: msg,
-        audio: Buffer.from(b64, "base64"),
-        container,
-      };
-    let stripped: string;
+    let plan;
     try {
-      stripped = stripWavHeader(b64);
+      plan = planAudioBase64(msg.audio, MAX_AUDIO_B64_CHARS);
     } catch (err) {
-      if (container === "wav")
-        // RIFF but not PCM16/24 kHz/mono (e.g. 44.1 kHz or stereo): convert.
-        return {
-          kind: "transcode",
-          message: msg,
-          audio: Buffer.from(b64, "base64"),
-          container,
-        };
       return {
         kind: "error",
-        code: "invalid_audio",
+        code: err instanceof AudioFormatError ? err.code : "invalid_audio",
         message: err instanceof Error ? err.message : "Invalid audio",
       };
     }
-    if (stripped !== msg.audio) {
-      msg.audio = stripped;
+    if (plan.kind === "transcode")
+      return {
+        kind: "transcode",
+        message: msg,
+        audio: plan.audio,
+        container: plan.container,
+      };
+    if (plan.container === "wav") {
+      // Strip the WAV header; raw PCM is forwarded untouched below.
+      msg.audio = plan.pcm.toString("base64");
       return { kind: "forward", payload: JSON.stringify(msg) };
     }
   }
