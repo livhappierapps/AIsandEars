@@ -36,9 +36,13 @@ import {
   handleClientFrame,
   translateUpstreamFrame,
 } from "./realtimeProtocol";
+import { AudioFormatError, transcodeToPcm16 } from "../lib/audioFormat";
 
 // xAI Realtime API endpoint — model is passed as a query param
-const XAI_REALTIME_URL = "wss://api.x.ai/v1/realtime";
+// XAI_REALTIME_URL override exists only for local end-to-end tests against a
+// fake upstream; leave it unset in production.
+const XAI_REALTIME_URL =
+  process.env.XAI_REALTIME_URL || "wss://api.x.ai/v1/realtime";
 
 // The voice model. "grok-voice-latest" tracks xAI's current speech-to-speech
 // model (grok-voice-3.0 as of Nov 2026). Override with XAI_VOICE_MODEL to pin.
@@ -48,6 +52,41 @@ const VOICE_MODEL = process.env.XAI_VOICE_MODEL || "grok-voice-latest";
 const VOICE = (process.env.XAI_VOICE || "ara").toLowerCase();
 // Cap on client frames buffered while the upstream xAI socket is still opening.
 const MAX_PENDING_FRAMES = 200;
+// Warn the client this long before its session expires (session.expiring).
+const EXPIRY_WARNING_MS = 60_000;
+
+/**
+ * Send a structured error frame, then close. Render's proxy (and many mobile
+ * WebSocket stacks) replace custom close codes/reasons with 1005/1006, so the
+ * JSON frame — which arrives before the close frame — is the reliable signal.
+ *
+ * `retryable: false` means "do not reconnect with this wsUrl"; the client must
+ * mint (or renew) a session first.
+ */
+export function sendErrorAndClose(
+  ws: WebSocket,
+  closeCode: number,
+  error: {
+    code: string;
+    message: string;
+    retryable: boolean;
+    expiresAt?: string;
+  },
+) {
+  if (ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(
+        JSON.stringify({
+          type: "error",
+          error: { type: "bridge_error", fatal: true, ...error },
+        }),
+      );
+    } catch {
+      // socket died between the check and the send; closing is all that's left
+    }
+  }
+  ws.close(closeCode, error.message.slice(0, 120));
+}
 
 export function attachGrokRealtimeProxy(server: Server) {
   // noServer: true means we handle the HTTP→WS upgrade ourselves (below),
@@ -104,7 +143,11 @@ export function attachGrokRealtimeProxy(server: Server) {
         { event: "leo_connect_rejected", reason: "missing_session_id" },
         "Leo connect rejected: missing sessionId",
       );
-      clientWs.close(4001, "Missing sessionId");
+      sendErrorAndClose(clientWs, 4001, {
+        code: "missing_session_id",
+        message: "Missing sessionId",
+        retryable: false,
+      });
       return;
     }
 
@@ -122,7 +165,11 @@ export function attachGrokRealtimeProxy(server: Server) {
           },
           "Leo connect rejected: invalid session",
         );
-        clientWs.close(4003, "Invalid session");
+        sendErrorAndClose(clientWs, 4003, {
+          code: "invalid_session",
+          message: "Invalid session",
+          retryable: false,
+        });
         return;
       }
       if (session.expiresAt && new Date() > session.expiresAt) {
@@ -135,15 +182,26 @@ export function attachGrokRealtimeProxy(server: Server) {
           },
           "Leo connect rejected: session expired",
         );
-        clientWs.close(4003, "Session expired");
+        sendErrorAndClose(clientWs, 4003, {
+          code: "session_expired",
+          message: "Session expired. Create a new session.",
+          retryable: false,
+          expiresAt: session.expiresAt.toISOString(),
+        });
         return;
       }
+
+      let currentExpiry: Date | null = session.expiresAt ?? null;
 
       // Key resolution: user-supplied key wins over server key.
       // If neither exists, close with a clear error.
       const xaiKey = userProvidedKey || process.env.XAI_API_KEY;
       if (!xaiKey) {
-        clientWs.close(4503, "xAI API key not configured");
+        sendErrorAndClose(clientWs, 4503, {
+          code: "provider_not_configured",
+          message: "xAI API key not configured",
+          retryable: false,
+        });
         return;
       }
 
@@ -200,7 +258,13 @@ export function attachGrokRealtimeProxy(server: Server) {
         // Tell the client the connection is ready.
         // ConversationFeed.tsx listens for this to switch status → "connected".
         if (clientWs.readyState === WebSocket.OPEN)
-          clientWs.send(JSON.stringify({ type: "connected" }));
+          clientWs.send(
+            JSON.stringify({
+              type: "connected",
+              sessionId,
+              expiresAt: currentExpiry?.toISOString() ?? null,
+            }),
+          );
       });
 
       xaiWs.on("error", (err) => {
@@ -238,7 +302,27 @@ export function attachGrokRealtimeProxy(server: Server) {
       // client → xAI: answer keep-alive pings locally, normalize session.update
       // and WAV-wrapped audio, then relay. Frames that arrive before the
       // upstream socket is open are queued instead of silently dropped.
+      const sendClientError = (code: string, message: string) => {
+        if (clientWs.readyState === WebSocket.OPEN)
+          clientWs.send(
+            JSON.stringify({
+              type: "error",
+              error: { type: "invalid_request_error", code, message },
+            }),
+          );
+      };
+      // Frames are processed strictly in order; compressed audio is
+      // transcoded asynchronously without letting later frames overtake it.
+      let clientChain: Promise<void> = Promise.resolve();
       const onClientMessage = (data: unknown, isBinary: boolean) => {
+        clientChain = clientChain
+          .then(() => processClientMessage(data, isBinary))
+          .catch((err) => {
+            logger.error({ err, sessionId }, "Client frame processing failed");
+          });
+      };
+      const processClientMessage = async (data: unknown, isBinary: boolean) => {
+        if (clientWs.readyState !== WebSocket.OPEN) return;
         let payload: string | Buffer = data as Buffer;
         if (!isBinary) {
           const action = handleClientFrame(String(data));
@@ -249,16 +333,31 @@ export function attachGrokRealtimeProxy(server: Server) {
           }
           if (action.kind === "drop") return;
           if (action.kind === "error") {
-            if (clientWs.readyState === WebSocket.OPEN)
-              clientWs.send(
-                JSON.stringify({
-                  type: "error",
-                  error: { message: action.message },
-                }),
-              );
+            sendClientError(action.code ?? "invalid_request", action.message);
             return;
           }
-          payload = action.payload;
+          if (action.kind === "transcode") {
+            try {
+              const pcm = await transcodeToPcm16(action.audio, action.container);
+              action.message.audio = pcm.toString("base64");
+              payload = JSON.stringify(action.message);
+            } catch (err) {
+              const code =
+                err instanceof AudioFormatError ? err.code : "decode_failed";
+              logger.warn(
+                { sessionId, container: action.container, code },
+                "Realtime audio transcode failed",
+              );
+              sendClientError(
+                code,
+                err instanceof Error ? err.message : "Could not decode audio",
+              );
+              return;
+            }
+            if (clientWs.readyState !== WebSocket.OPEN) return;
+          } else {
+            payload = action.payload;
+          }
         }
         if (xaiWs.readyState === WebSocket.OPEN) {
           xaiWs.send(payload);
@@ -280,19 +379,78 @@ export function attachGrokRealtimeProxy(server: Server) {
       for (const f of earlyFrames.splice(0))
         onClientMessage(f.data, f.isBinary);
 
-      const expiryTimer = session.expiresAt
-        ? setTimeout(
-            () => {
-              clientWs.close(4003, "Session expired");
-              if (xaiWs.readyState < WebSocket.CLOSING) xaiWs.close();
-            },
-            Math.max(
-              0,
-              Math.min(2_147_483_647, session.expiresAt.getTime() - Date.now()),
-            ),
-          )
-        : null;
-      expiryTimer?.unref();
+      // ── Expiry ────────────────────────────────────────────────────────────
+      // 60 s before expiry: {type:"session.expiring"} so the client can renew.
+      // At expiry: re-read the row (POST /api/bridge/session/:id/renew may have
+      // extended it). Extended → {type:"session.renewed"} and keep going;
+      // otherwise a fatal session_expired error frame, then close 4003.
+      let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+      let warningTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearExpiryTimers = () => {
+        if (expiryTimer) clearTimeout(expiryTimer);
+        if (warningTimer) clearTimeout(warningTimer);
+        expiryTimer = warningTimer = null;
+      };
+      const expireNow = (expiresAt: Date) => {
+        sendErrorAndClose(clientWs, 4003, {
+          code: "session_expired",
+          message: "Session expired. Create a new session.",
+          retryable: false,
+          expiresAt: expiresAt.toISOString(),
+        });
+        if (xaiWs.readyState < WebSocket.CLOSING) xaiWs.close();
+      };
+      const scheduleExpiry = (expiresAt: Date) => {
+        clearExpiryTimers();
+        const ms = expiresAt.getTime() - Date.now();
+        const clamp = (n: number) => Math.max(0, Math.min(2_147_483_647, n));
+        if (ms > EXPIRY_WARNING_MS) {
+          warningTimer = setTimeout(() => {
+            if (clientWs.readyState === WebSocket.OPEN)
+              clientWs.send(
+                JSON.stringify({
+                  type: "session.expiring",
+                  sessionId,
+                  expiresAt: expiresAt.toISOString(),
+                  secondsRemaining: Math.max(
+                    0,
+                    Math.round((expiresAt.getTime() - Date.now()) / 1000),
+                  ),
+                }),
+              );
+          }, clamp(ms - EXPIRY_WARNING_MS));
+          warningTimer.unref();
+        }
+        expiryTimer = setTimeout(async () => {
+          let latest: Date | null | undefined = expiresAt;
+          try {
+            latest = (await storage.getSession(sessionId))?.expiresAt;
+          } catch (err) {
+            logger.warn({ err, sessionId }, "Expiry re-check failed; expiring");
+          }
+          if (clientWs.readyState !== WebSocket.OPEN) return;
+          if (latest && latest.getTime() > Date.now() + 1_000) {
+            currentExpiry = latest;
+            clientWs.send(
+              JSON.stringify({
+                type: "session.renewed",
+                sessionId,
+                expiresAt: latest.toISOString(),
+              }),
+            );
+            scheduleExpiry(latest);
+            return;
+          }
+          if (latest === null) {
+            // Row now has no expiry (e.g. converted to a monthly plan).
+            currentExpiry = null;
+            return;
+          }
+          expireNow(latest ?? expiresAt);
+        }, clamp(ms));
+        expiryTimer.unref();
+      };
+      if (currentExpiry) scheduleExpiry(currentExpiry);
 
       // ── Teardown ──────────────────────────────────────────────────────────
       // When either side closes, close the other. Code 1000 = clean close.
@@ -306,7 +464,7 @@ export function attachGrokRealtimeProxy(server: Server) {
       });
 
       clientWs.on("close", (code, reason) => {
-        if (expiryTimer) clearTimeout(expiryTimer);
+        clearExpiryTimers();
         pendingFrames.length = 0;
         const clean = code === 1000;
         if (!clean) {
@@ -334,7 +492,12 @@ export function attachGrokRealtimeProxy(server: Server) {
       });
     } catch (err: any) {
       logger.error({ err }, "Realtime proxy setup error");
-      clientWs.close(4500, "Session setup failed");
+      // Usually the session database is unreachable — worth retrying later.
+      sendErrorAndClose(clientWs, 4500, {
+        code: "server_unavailable",
+        message: "Session setup failed (database unreachable?). Retry shortly.",
+        retryable: true,
+      });
     }
   });
 

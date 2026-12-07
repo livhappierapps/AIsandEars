@@ -100,6 +100,8 @@ async function buildAll() {
       "puppeteer",
       "puppeteer-core",
       "electron",
+      // Locates its bundled binary relative to its own package directory.
+      "ffmpeg-static",
     ],
     sourcemap: "linked",
     plugins: [

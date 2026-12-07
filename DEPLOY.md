@@ -235,3 +235,19 @@ and `lib/db/drizzle.config.ts` limits it to `tablesFilter: ["paid_sessions"]`:
 load balancer) so per-client limits use the real client IP. Override with
 `TRUST_PROXY_HOPS` (0 = no proxy).
 
+
+## Middleman / bridge clients
+
+- `GET /api/warmup` — unauthenticated readiness probe. Call it before creating a
+  session: on the Render free tier the first request wakes the instance
+  (25–50 s). `200 {ready:true, db:"ok"}` means session creation will work;
+  `503 {ready:false, db:"unreachable"}` means the database is down.
+  `/api/healthz` stays DB-independent because it is Render's health check.
+- Audio is identified by its bytes, not its file name or `format` hint. AAC
+  (MP4/M4A, ADTS), Ogg, WebM, AMR, MP3 and non-24 kHz WAV are transcoded to
+  PCM16 24 kHz mono with the bundled `ffmpeg-static` binary (no system ffmpeg
+  needed on Render; `FFMPEG_BIN` still overrides it).
+- Session expiry is signalled with a JSON frame before the socket closes
+  (`{type:"error", error:{code:"session_expired", retryable:false}}`), because
+  Render's proxy turns custom close codes into 1005/1006. Bridge sessions can be
+  extended with `POST /api/bridge/session/:id/renew` before they expire.

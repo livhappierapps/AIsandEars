@@ -1,4 +1,3 @@
-import { extractPcm16Wav } from "@workspace/media-utils";
 /**
  * musicAnalyze.ts — Server-side music analysis endpoint
  *
@@ -15,7 +14,8 @@ import { extractPcm16Wav } from "@workspace/media-utils";
  *   - Hard cap on buffer size (~5MB base64 ≈ ~3.7MB audio)
  *
  * ALGORITHM:
- *   1. Detect format (WAV magic bytes, format hint, or ffmpeg decode for compressed)
+ *   1. Sniff the container from magic bytes (WAV, MP4/M4A, ADTS AAC, Ogg,
+ *      WebM, AMR, MP3…) and transcode to PCM16 24 kHz mono (lib/audioFormat)
  *   2. Compute RMS energy and zero-crossing rate
  *   3. Compute chroma features via Goertzel algorithm (12 pitch classes)
  *   4. Detect key + mode via Krumhansl-Schmuckler profile correlation
@@ -25,106 +25,34 @@ import { extractPcm16Wav } from "@workspace/media-utils";
  */
 
 import { Router, type IRouter } from "express";
-import * as fs from "fs";
-import * as os from "os";
-import * as path from "path";
-import * as crypto from "crypto";
-import { execFile } from "child_process";
-import { promisify } from "util";
 import { storage } from "../storage";
 import { logger } from "../lib/logger";
-
-const execFileAsync = promisify(execFile);
-
-// Resolve ffmpeg binary: allow override via FFMPEG_BIN env var, otherwise rely on PATH.
-// In production deployments, set FFMPEG_BIN to an absolute path if ffmpeg is not on PATH.
-const FFMPEG_BIN = process.env.FFMPEG_BIN ?? "ffmpeg";
+import { AudioFormatError, normalizeToPcm16 } from "../lib/audioFormat";
 
 const router: IRouter = Router();
 
 // Hard cap: ~5MB base64 ≈ ~3.75MB audio
 const MAX_AUDIO_B64_CHARS = 5_000_000;
 
-// ── Format detection ──────────────────────────────────────────────────────────
+// ── Format hint (informational only) ──────────────────────────────────────────
 
-/** True when the buffer starts with the RIFF/WAV magic bytes. */
-function isWAV(buf: Buffer): boolean {
-  return buf.length >= 4 && buf.readUInt32BE(0) === 0x52494646; // "RIFF"
+const KNOWN_FORMAT_HINTS = new Set([
+  "wav", "pcm16", "m4a", "mp4", "3gp", "3gpp", "aac", "amr",
+  "ogg", "opus", "webm", "mp3", "flac", "caf",
+]);
+
+/** True when a legacy client `format` hint agrees with the sniffed container. */
+function formatMatches(hint: string, container: string): boolean {
+  const h = hint.toLowerCase();
+  if (container === "mp4") return ["m4a", "mp4", "3gp", "3gpp", "aac"].includes(h);
+  if (container === "adts") return h === "aac";
+  if (container === "wav") return h === "wav" || h === "pcm16";
+  if (container === "webm") return h === "webm";
+  if (container === "ogg") return h === "ogg" || h === "opus";
+  return h === container;
 }
 
-/**
- * Map a client-supplied format hint to an ffmpeg input-format string.
- * Returns null when ffmpeg is not needed (WAV / raw PCM).
- */
-function ffmpegFormatHint(hint?: string): string | null {
-  if (!hint) return null;
-  const lower = hint.toLowerCase();
-  if (lower === "m4a" || lower === "mp4" || lower === "3gp" || lower === "3gpp")
-    return "mp4";
-  if (lower === "aac") return "aac";
-  if (lower === "amr") return "amr";
-  if (lower === "ogg" || lower === "opus") return "ogg";
-  if (lower === "webm") return "webm";
-  if (lower === "wav" || lower === "pcm16") return null;
-  throw new Error("Unsupported audio format");
-}
 
-// ── FFmpeg decode to PCM WAV ──────────────────────────────────────────────────
-
-/**
- * Transcode an arbitrary compressed audio buffer to 24 kHz mono PCM16 WAV
- * using the system ffmpeg binary. Uses temp files for format compatibility
- * (many container formats like M4A require seekable input streams).
- *
- * Throws if ffmpeg fails or produces no output.
- */
-async function decodeAudioToWAV(
-  inputBuffer: Buffer,
-  inputFormat: string,
-): Promise<Buffer> {
-  const id = crypto.randomBytes(8).toString("hex");
-  // Use the format hint as the file extension so ffmpeg auto-detects the container
-  const ext = inputFormat === "mp4" ? "m4a" : inputFormat;
-  const inputPath = path.join(os.tmpdir(), `leo-music-in-${id}.${ext}`);
-  const outputPath = path.join(os.tmpdir(), `leo-music-out-${id}.wav`);
-
-  await fs.promises.writeFile(inputPath, inputBuffer, {
-    mode: 0o600,
-    flag: "wx",
-  });
-
-  try {
-    await execFileAsync(
-      FFMPEG_BIN,
-      [
-        "-y", // overwrite output without prompting
-        "-protocol_whitelist",
-        "file,pipe",
-        "-f",
-        inputFormat,
-        "-i",
-        inputPath, // input file
-        "-t",
-        "10",
-        "-ar",
-        "24000", // resample to 24 kHz
-        "-ac",
-        "1", // mono
-        "-acodec",
-        "pcm_s16le", // PCM 16-bit little-endian
-        outputPath, // output WAV
-      ],
-      { timeout: 10_000, maxBuffer: 1_048_576 },
-    );
-    return await fs.promises.readFile(outputPath);
-  } finally {
-    fs.promises.unlink(inputPath).catch(() => {});
-    fs.promises.unlink(outputPath).catch(() => {});
-  }
-}
-
-// ── Key detection profiles ────────────────────────────────────────────────────
-// Krumhansl-Schmuckler key profiles (1990). Root = C (index 0).
 const MAJOR_PROFILE = [
   6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
 ];
@@ -151,11 +79,6 @@ const NOTE_NAMES = [
 interface ParsedAudio {
   samples: Float32Array;
   sampleRate: number;
-}
-
-function parseWAV(buffer: Buffer): ParsedAudio {
-  const pcm = Buffer.from(extractPcm16Wav(buffer.toString("latin1")), "latin1");
-  return fromRawPCM16(pcm, 24000);
 }
 
 function fromRawPCM16(buffer: Buffer, sampleRate = 24000): ParsedAudio {
@@ -429,78 +352,53 @@ router.post("/music-analyze", async (req, res): Promise<void> => {
     // ── Session auth ────────────────────────────────────────────────────────
     const session = await storage.getSession(sessionId);
     if (!session) {
-      res.status(403).json({ error: "Invalid session" });
+      res.status(403).json({ error: "Invalid session", code: "invalid_session" });
       return;
     }
     if (session.expiresAt && new Date() > session.expiresAt) {
-      res.status(403).json({ error: "Session expired" });
+      res.status(403).json({
+        error: "Session expired. Create a new session.",
+        code: "session_expired",
+        expiresAt: session.expiresAt.toISOString(),
+      });
       return;
     }
 
     // ── Decode audio ─────────────────────────────────────────────────────────
-    const rawBuffer = Buffer.from(audioData, "base64");
-
-    let parsed: ParsedAudio;
-
-    let compressedFormat: string | null;
-    try {
-      compressedFormat = ffmpegFormatHint(format);
-    } catch {
-      res.status(400).json({ error: "Unsupported audio format" });
+    // The container is identified from its bytes, never from `format` or the
+    // file name: Middleman's Android recorder writes AAC into files named .wav.
+    // `format` is accepted for backward compatibility and only logged.
+    if (format !== undefined && !KNOWN_FORMAT_HINTS.has(String(format).toLowerCase())) {
+      res.status(400).json({ error: "Unsupported audio format", code: "unsupported_audio" });
       return;
     }
-
-    if (isWAV(rawBuffer)) {
-      // Explicit WAV — parse directly (iOS PCM16 chunks wrapped in a WAV header)
-      try {
-        parsed = parseWAV(rawBuffer);
-      } catch {
-        res
-          .status(422)
-          .json({ error: "Invalid WAV: expected intact PCM16, 24 kHz mono" });
-        return;
-      }
-    } else if (compressedFormat) {
-      // Client supplied a format hint (e.g. "m4a" from Android) — transcode via ffmpeg.
-      // Do NOT fall back to raw PCM16: treating compressed bytes as PCM produces
-      // garbage feature extraction while silently masking a configuration failure.
-      try {
-        const wavBuffer = await decodeAudioToWAV(rawBuffer, compressedFormat);
-        parsed = parseWAV(wavBuffer);
-        logger.debug(
-          { sessionId, format: compressedFormat },
-          "music-analyze: ffmpeg decoded compressed audio",
+    const rawBuffer = Buffer.from(audioData, "base64");
+    let parsed: ParsedAudio;
+    try {
+      const norm = await normalizeToPcm16(rawBuffer, { maxSeconds: 10 });
+      if (format && norm.container !== "pcm" && !formatMatches(format, norm.container))
+        logger.info(
+          { sessionId, hint: format, actual: norm.container },
+          "music-analyze: format hint did not match audio bytes; used bytes",
         );
-      } catch (decodeErr) {
+      parsed = fromRawPCM16(
+        norm.pcm,
+        norm.container === "pcm" ? (clientSampleRate ?? 24000) : 24000,
+      );
+    } catch (err) {
+      if (err instanceof AudioFormatError) {
         logger.warn(
-          { sessionId, format: compressedFormat, err: decodeErr },
-          "music-analyze: ffmpeg decode failed",
+          { sessionId, code: err.code, err: err.message },
+          "music-analyze: audio rejected",
         );
         res
-          .status(422)
-          .json({
-            error:
-              "Could not decode audio. Ensure ffmpeg is available in the server environment.",
-          });
+          .status(err.code === "decoder_unavailable" ? 503 : 422)
+          .json({ error: err.message, code: err.code });
         return;
       }
-    } else {
-      // No hint and not WAV — treat as raw PCM16 (iOS streaming chunks)
-      if (
-        format === "wav" ||
-        rawBuffer.length % 2 ||
-        rawBuffer.toString("ascii", 4, 8) === "ftyp" ||
-        rawBuffer.toString("ascii", 0, 4) === "OggS"
-      ) {
-        res
-          .status(422)
-          .json({
-            error: "Compressed or damaged audio needs a valid format hint",
-          });
-        return;
-      }
-      parsed = fromRawPCM16(rawBuffer, clientSampleRate ?? 24000);
+      throw err;
     }
+
 
     const { samples, sampleRate } = parsed;
 

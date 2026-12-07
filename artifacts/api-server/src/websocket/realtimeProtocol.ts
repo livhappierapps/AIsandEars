@@ -1,4 +1,5 @@
 import { extractPcm16Wav } from "@workspace/media-utils";
+import { sniffContainer, type AudioContainer } from "../lib/audioFormat";
 /**
  * realtimeProtocol.ts — pure helpers that adapt traffic between our clients
  * (web app, Expo app, Middleman bridge) and the current xAI Voice Agent API.
@@ -114,7 +115,15 @@ export type ClientAction =
   | { kind: "pong" }
   | { kind: "forward"; payload: string }
   | { kind: "drop" }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string; code?: string }
+  /** Compressed audio (AAC/M4A, Ogg, WebM, non-24k WAV…): transcode, then
+   *  set `message.audio` to base64 PCM16 and forward. */
+  | {
+      kind: "transcode";
+      message: Record<string, unknown>;
+      audio: Buffer;
+      container: Exclude<AudioContainer, "pcm">;
+    };
 
 /** Decide what to do with one text frame from a client. */
 export function handleClientFrame(raw: string): ClientAction {
@@ -146,12 +155,44 @@ export function handleClientFrame(raw: string): ClientAction {
     msg.type === "input_audio_buffer.append" &&
     typeof msg.audio === "string"
   ) {
-    let stripped: string;
-    try {
-      stripped = stripWavHeader(msg.audio);
-    } catch (err) {
+    const b64 = msg.audio;
+    if (
+      !b64 ||
+      b64.length > 1_000_000 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(b64) ||
+      b64.length % 4 !== 0
+    )
       return {
         kind: "error",
+        code: "invalid_audio",
+        message: "Invalid or oversized base64 audio",
+      };
+    // Identify the audio by its bytes, not by what the client called it:
+    // Android's recorder writes AAC into files named ".wav".
+    const head = Buffer.from(b64.slice(0, 64), "base64");
+    const container = sniffContainer(head);
+    if (container !== "pcm" && container !== "wav")
+      return {
+        kind: "transcode",
+        message: msg,
+        audio: Buffer.from(b64, "base64"),
+        container,
+      };
+    let stripped: string;
+    try {
+      stripped = stripWavHeader(b64);
+    } catch (err) {
+      if (container === "wav")
+        // RIFF but not PCM16/24 kHz/mono (e.g. 44.1 kHz or stereo): convert.
+        return {
+          kind: "transcode",
+          message: msg,
+          audio: Buffer.from(b64, "base64"),
+          container,
+        };
+      return {
+        kind: "error",
+        code: "invalid_audio",
         message: err instanceof Error ? err.message : "Invalid audio",
       };
     }

@@ -32,6 +32,7 @@ onlyBuiltDependencies:
   - '@swc/core'
   - dtrace-provider
   - esbuild
+  - ffmpeg-static
   - msw
   - unrs-resolver
 
