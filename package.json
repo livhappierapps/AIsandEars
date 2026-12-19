@@ -11,7 +11,7 @@
   "private": true,
   "devDependencies": {
     "eas-cli": "20.5.1",
-    "prettier": "^3.9.5",
+    "prettier": "^3.10.3",
     "typescript": "~6.0.3"
   }
 }
